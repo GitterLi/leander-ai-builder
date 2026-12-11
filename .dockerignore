@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!/*.py
+!/*.html
+!frontend/
+!frontend/**

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Leander's AI Builder API</title>
+    <script>
+        if (window.location.protocol === "file:") {
+            window.location.replace("http://127.0.0.1:8000/");
+        }
+    </script>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            display: grid;
+            place-items: center;
+            min-height: 100vh;
+            margin: 0;
+            padding: 1rem;
+            background: #f3f7f5;
+            color: #152b22;
+            font: 1rem system-ui, sans-serif;
+        }
+        main {
+            width: min(100%, 29rem);
+            padding: clamp(1.5rem, 6vw, 2.75rem);
+            background: white;
+            border: 1px solid #d3e1d9;
+            border-radius: 1.25rem;
+        }
+        h1 { margin: 0 0 1.5rem; font-size: 2.5rem; letter-spacing: -.04em; }
+        label { display: block; margin-bottom: .5rem; font-weight: 600; }
+        .fields { display: flex; flex-wrap: wrap; gap: .5rem; }
+        input, button {
+            min-height: 2.75rem;
+            padding: .65rem .85rem;
+            border-radius: .55rem;
+            font: inherit;
+        }
+        input { flex: 1 1 10rem; min-width: 0; border: 1px solid #799389; }
+        button { border: 0; background: #176343; color: white; cursor: pointer; }
+        button:disabled { cursor: wait; opacity: .7; }
+        :focus-visible { outline: 2px solid #176343; outline-offset: 3px; }
+        output {
+            display: block;
+            margin-top: 1rem;
+            min-height: 3rem;
+            padding: .8rem;
+            border-radius: .55rem;
+            background: #edf5f0;
+            overflow-wrap: anywhere;
+        }
+        a { display: inline-block; margin-top: 1rem; color: #176343; }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>Leander's AI Builder API</h1>
+        <form action="/hello" method="get">
+            <label for="name">名字</label>
+            <div class="fields">
+                <input id="name" name="name" placeholder="例如：小明" required>
+                <button type="submit">打招呼</button>
+            </div>
+        </form>
+        <output for="name" role="status">问候语会显示在这里</output>
+        <nav aria-label="站点导航">
+            <a href="/docs">API 文档</a> · <a href="/history">问答历史</a>
+        </nav>
+    </main>
+    <script>
+        const form = document.querySelector("form");
+        const nameField = document.querySelector("#name");
+        const button = form.querySelector("button");
+        const result = document.querySelector("output");
+
+        form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const name = nameField.value.trim();
+            if (!name) {
+                result.textContent = "请输入名字";
+                nameField.focus();
+                return;
+            }
+
+            button.disabled = true;
+            result.textContent = "正在请求…";
+            try {
+                const url = new URL(form.action);
+                url.searchParams.set("name", name);
+                const response = await fetch(url);
+                if (!response.ok) {
+                    throw new Error("/hello request failed");
+                }
+                result.textContent = await response.text();
+            } catch {
+                result.textContent = "请求失败，请重试";
+            } finally {
+                button.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,148 @@
+import asyncio
+import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
+
+from chat import ChatRequest, build_chat_response
+from chat_history import ConversationTurn, history_db, insert_chat, read_turns, require_local_request
+
+router = APIRouter(dependencies=[Depends(require_local_request)], tags=["chat jobs"])
+logger = logging.getLogger("uvicorn.error")
+
+
+class NewChatJob(ChatRequest):
+    job_id: UUID
+    conversation_id: UUID
+
+
+class ChatJob(BaseModel):
+    id: UUID
+    conversation_id: UUID
+    question: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    error: str | None
+
+
+class ConversationState(BaseModel):
+    turns: list[ConversationTurn]
+    job: ChatJob | None
+
+
+def run_job(job_id: str) -> None:
+    with history_db() as connection:
+        claimed = connection.execute("""
+            UPDATE chat_jobs SET status = 'running', runner_pid = ?
+            WHERE id = ? AND status = 'queued'
+        """, (os.getpid(), job_id))
+        if claimed.rowcount != 1:
+            return
+        row = connection.execute("SELECT request_json FROM chat_jobs WHERE id = ?", (job_id,)).fetchone()
+
+    try:
+        request = ChatRequest.model_validate_json(row["request_json"])
+        response = build_chat_response(request)
+        with history_db() as connection:
+            insert_chat(connection, request.question, response.model_dump_json(), request.conversation_id)
+            connection.execute("""
+                UPDATE chat_jobs SET status = 'succeeded', runner_pid = NULL WHERE id = ?
+            """, (job_id,))
+    except HTTPException as error:
+        detail = error.detail
+        message = detail.get("message") if isinstance(detail, dict) else detail
+        report_failure(job_id, message if isinstance(message, str) else "问答请求失败。")
+    except Exception:
+        logger.exception("Chat job %s failed", job_id)
+        report_failure(job_id, "后台任务失败，可以重新发送。")
+
+
+def report_failure(job_id: str, message: str) -> None:
+    with history_db() as connection:
+        connection.execute("""
+            UPDATE chat_jobs SET status = 'failed', error = ?, runner_pid = NULL
+            WHERE id = ?
+        """, (message, job_id))
+
+
+def recover_queued_jobs() -> list[str]:
+    with history_db() as connection:
+        running = connection.execute("SELECT id, runner_pid FROM chat_jobs WHERE status = 'running'").fetchall()
+        for job in running:
+            try:
+                os.kill(job["runner_pid"], 0)
+            except ProcessLookupError:
+                connection.execute("""
+                    UPDATE chat_jobs SET status = 'failed', error = ?, runner_pid = NULL
+                    WHERE id = ? AND runner_pid = ?
+                """, ("本地服务此前停止，任务未完成。可以重新发送。", job["id"], job["runner_pid"]))
+            except PermissionError:
+                continue
+        queued = connection.execute("SELECT id FROM chat_jobs WHERE status = 'queued' ORDER BY created_at")
+        return [row["id"] for row in queued]
+
+
+@asynccontextmanager
+async def chat_job_lifespan(app: FastAPI):
+    executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="chat-job")
+    app.state.chat_executor = executor
+    try:
+        for job_id in recover_queued_jobs():
+            executor.submit(run_job, job_id)
+        yield
+    finally:
+        await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)
+
+
+@router.post("/chat/jobs", status_code=202, summary="提交后台问答")
+def submit_job(payload: NewChatJob, request: Request) -> ChatJob:
+    job_id, conversation_id = str(payload.job_id), str(payload.conversation_id)
+    request_json = payload.model_dump_json(exclude={"job_id"})
+    with history_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute("SELECT * FROM chat_jobs WHERE id = ?", (job_id,)).fetchone()
+        if existing is not None:
+            if existing["request_json"] != request_json:
+                raise HTTPException(status_code=409, detail="此任务 ID 已用于另一条消息。")
+            return ChatJob.model_validate(dict(existing))
+        active = connection.execute("""
+            SELECT id FROM chat_jobs WHERE conversation_id = ? AND status IN ('queued', 'running')
+        """, (conversation_id,)).fetchone()
+        if active is not None:
+            raise HTTPException(status_code=409, detail="这个会话已有任务在运行。")
+        connection.execute("""
+            INSERT INTO chat_jobs (id, conversation_id, question, request_json, created_at, status)
+            VALUES (?, ?, ?, ?, ?, 'queued')
+        """, (job_id, conversation_id, payload.question, request_json, datetime.now(timezone.utc).isoformat()))
+    request.app.state.chat_executor.submit(run_job, job_id)
+    return ChatJob(
+        id=payload.job_id, conversation_id=payload.conversation_id, question=payload.question,
+        status="queued", error=None,
+    )
+
+
+@router.get("/chat/jobs/{job_id}", summary="查看后台问答状态")
+def get_job(job_id: UUID, response: Response) -> ChatJob:
+    response.headers["Cache-Control"] = "no-store"
+    with history_db() as connection:
+        row = connection.execute("SELECT * FROM chat_jobs WHERE id = ?", (str(job_id),)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="找不到这条后台任务。")
+    return ChatJob.model_validate(dict(row))
+
+
+@router.get("/conversations/{conversation_id}/state", summary="恢复聊天消息和当前后台任务")
+def conversation_state(conversation_id: UUID, response: Response) -> ConversationState:
+    response.headers["Cache-Control"] = "no-store"
+    with history_db() as connection:
+        connection.execute("BEGIN")
+        turns = read_turns(connection, conversation_id)
+        row = connection.execute("""
+            SELECT * FROM chat_jobs WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1
+        """, (str(conversation_id),)).fetchone()
+    return ConversationState(turns=turns, job=ChatJob.model_validate(dict(row)) if row else None)

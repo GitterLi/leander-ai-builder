@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#fbf9f5">
+    <title>Leander’s AI Builder · 聊天</title>
+    <link rel="stylesheet" href="/assets/chat.css?v=model-pricing">
+    <script src="/assets/chat.js?v=model-pricing" defer></script>
+</head>
+<body>
+    <!-- site-navigation -->
+    <div class="app">
+        <aside class="sidebar" aria-label="会话历史">
+            <button id="new-chat" class="new-chat" type="button"><span aria-hidden="true">＋</span> 新对话</button>
+            <h2 class="sidebar-heading">会话历史</h2>
+            <div id="conversations" class="conversations" aria-label="已保存的对话"></div>
+        </aside>
+
+        <main class="chat">
+            <header class="chat-header">
+                <h1 id="chat-title">新对话</h1>
+            </header>
+
+            <section id="thread" class="thread" aria-label="聊天消息">
+                <div id="welcome" class="welcome">
+                    <span class="welcome-icon" aria-hidden="true">✳</span>
+                    <h2>今天想聊些什么？</h2>
+                    <div class="suggestions" aria-label="试试这样问">
+                        <button type="button" data-prompt="用简单例子解释一下 API 是怎么工作的。">用例子解释 API <span aria-hidden="true">↗</span></button>
+                        <button type="button" data-prompt="搜索 Python 的最新版本，再读取官方更新日志。">查一下 Python 最新版本 <span aria-hidden="true">↗</span></button>
+                    </div>
+                </div>
+                <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
+            </section>
+
+            <div class="compose-area">
+                <form id="composer" class="composer">
+                    <label class="sr-only" for="prompt">消息</label>
+                    <textarea id="prompt" rows="1" placeholder="输入消息…" required></textarea>
+                    <div class="compose-controls">
+                        <div class="compose-options">
+                            <button id="choose-model" class="model-trigger" type="button" aria-haspopup="dialog" aria-controls="model-dialog">
+                                <span id="selected-model-label">DeepSeek V4.1 Flash</span><span aria-hidden="true">⌄</span>
+                            </button>
+                            <label class="search-control">
+                                <input id="web-search" type="checkbox" checked>
+                                <span>联网搜索</span>
+                            </label>
+                        </div>
+                        <button id="send" class="send" type="submit" aria-label="发送消息" title="发送消息">
+                            <span aria-hidden="true">↑</span>
+                        </button>
+                    </div>
+                </form>
+                <p id="status" class="status" role="status"></p>
+                <p class="shortcut">Enter 发送 · Shift + Enter 换行</p>
+            </div>
+        </main>
+    </div>
+    <dialog id="model-dialog" class="model-dialog" aria-labelledby="model-title">
+        <header>
+            <h2 id="model-title">选择模型</h2>
+            <form method="dialog"><button class="close-dialog" aria-label="关闭模型选择">×</button></form>
+        </header>
+        <p id="model-example" class="model-note"></p>
+        <div id="model-options" class="model-options"></div>
+        <footer id="model-pricing" class="model-note"></footer>
+    </dialog>
+</body>
+</html>
