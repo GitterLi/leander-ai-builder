@@ -9,6 +9,7 @@ const messages = document.querySelector("#messages");
 const welcome = document.querySelector("#welcome");
 const title = document.querySelector("#chat-title");
 const status = document.querySelector("#status");
+const quotaLabel = document.querySelector("#chat-quota");
 const modelTrigger = document.querySelector("#choose-model");
 const modelDialog = document.querySelector("#model-dialog");
 const modelOptions = document.querySelector("#model-options");
@@ -33,6 +34,9 @@ let pollTimer;
 const submitting = new Set();
 let selectedModel = "deepseek-ai/DeepSeek-V4.1-Flash";
 let catalog = null;
+let quota;
+let quotaTimer;
+let quotaRequest = 0;
 
 function node(tag, text, className) {
     const element = document.createElement(tag);
@@ -224,7 +228,8 @@ function scrollToLatest() {
 function updateComposer() {
     promptField.style.height = "auto";
     promptField.style.height = Math.min(promptField.scrollHeight, 160) + "px";
-    sendButton.disabled = loading || submitting.has(activeId) || isActive(activeJob) || !promptField.value.trim();
+    sendButton.disabled = loading || quota === undefined || quota?.remaining === 0 ||
+        submitting.has(activeId) || isActive(activeJob) || !promptField.value.trim();
 }
 
 function isActive(job) {
@@ -279,6 +284,24 @@ async function api(path, options = {}) {
         throw error;
     }
     return data;
+}
+
+async function refreshQuota() {
+    const request = ++quotaRequest;
+    const latest = await api("/chat/quota");
+    if (request !== quotaRequest) return;
+    quota = latest;
+    clearTimeout(quotaTimer);
+    quotaLabel.hidden = quota === null;
+    if (quota !== null) {
+        quotaLabel.textContent = quota.remaining === 0
+            ? "今日免费体验已用完 · 北京时间 00:00 恢复"
+            : `今日免费体验剩余 ${quota.remaining} / ${quota.limit} 次 · 北京时间 00:00 刷新`;
+        quotaLabel.classList.toggle("exhausted", quota.remaining === 0);
+        const untilReset = Date.parse(quota.resets_at) - Date.now();
+        quotaTimer = setTimeout(() => refreshQuota().catch(() => {}), Math.max(1000, untilReset + 1000));
+    }
+    updateComposer();
 }
 
 async function loadModelCatalog() {
@@ -537,6 +560,7 @@ async function sendPrompt(event) {
                 : "暂时无法确认提交结果。重新打开聊天页后会自动检查这条任务。";
         }
     } finally {
+        await refreshQuota().catch(() => {});
         submitting.delete(id);
         if (id === activeId) updateComposer();
         const updates = [refreshSidebar()];
@@ -588,10 +612,11 @@ async function init() {
         }
     }
     try {
+        await refreshQuota();
         await restoreSubmissions();
-        await refreshSidebar();
+        await Promise.all([refreshSidebar(), refreshQuota()]);
     } catch {
-        status.textContent = "无法加载会话历史。";
+        status.textContent = quota === undefined ? "暂时无法读取体验额度，请刷新重试。" : "无法加载会话历史。";
     } finally {
         loading = false;
         updateComposer();
@@ -602,7 +627,8 @@ async function init() {
 }
 
 document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
+    if (document.visibilityState === "visible" && quota !== undefined) {
+        refreshQuota().catch(() => {});
         if (activeId && !submitting.has(activeId)) loadSnapshot(activeId).catch(() => {});
         updateProgress();
     }

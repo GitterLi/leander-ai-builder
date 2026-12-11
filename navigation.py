@@ -10,9 +10,11 @@ PAGES = (
 NAVIGATION_STYLES = '<link rel="stylesheet" href="/assets/navigation.css">'
 
 
-def site_header(current: str) -> str:
+def site_header(current: str, *, show_history: bool = True) -> str:
     links = []
     for path, label in PAGES:
+        if path == "/history" and not show_history:
+            continue
         active = ' aria-current="page"' if path == current else ""
         links.append(f'<a href="{path}"{active}>{label}</a>')
     return (
@@ -25,7 +27,7 @@ def site_header(current: str) -> str:
     )
 
 
-def navigable_page(path: Path, current: str) -> HTMLResponse:
+def navigable_page(path: Path, current: str, *, show_history: bool = True) -> HTMLResponse:
     html = path.read_text(encoding="utf-8")
     html = html.replace("</head>", NAVIGATION_STYLES + "\n</head>", 1)
-    return HTMLResponse(html.replace("<!-- site-navigation -->", site_header(current), 1))
+    return HTMLResponse(html.replace("<!-- site-navigation -->", site_header(current, show_history=show_history), 1))

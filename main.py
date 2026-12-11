@@ -33,7 +33,7 @@ def healthcheck() -> dict[str, str]:
 
 @app.get("/", include_in_schema=False)
 def index() -> HTMLResponse:
-    return navigable_page(frontend / "chat.html", "/")
+    return navigable_page(frontend / "chat.html", "/", show_history=not app.state.visitor_secret)
 
 
 @app.get("/docs", include_in_schema=False)
@@ -45,7 +45,8 @@ def docs(request: Request) -> HTMLResponse:
         oauth2_redirect_url=prefix + "/docs/oauth2-redirect",
     )
     html = page.body.decode("utf-8").replace("</head>", NAVIGATION_STYLES + "\n</head>", 1)
-    return HTMLResponse(html.replace("<body>", '<body class="docs-page">\n' + site_header("/docs"), 1))
+    header = site_header("/docs", show_history=not app.state.visitor_secret)
+    return HTMLResponse(html.replace("<body>", '<body class="docs-page">\n' + header, 1))
 
 
 @app.get("/docs/oauth2-redirect", include_in_schema=False)

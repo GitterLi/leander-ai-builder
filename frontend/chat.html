@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#fbf9f5">
     <title>Leander’s AI Builder · 聊天</title>
-    <link rel="stylesheet" href="/assets/chat.css?v=model-pricing">
-    <script src="/assets/chat.js?v=model-pricing" defer></script>
+    <link rel="stylesheet" href="/assets/chat.css?v=daily-quota">
+    <script src="/assets/chat.js?v=daily-quota" defer></script>
 </head>
 <body>
     <!-- site-navigation -->
@@ -48,11 +48,12 @@
                                 <span>联网搜索</span>
                             </label>
                         </div>
-                        <button id="send" class="send" type="submit" aria-label="发送消息" title="发送消息">
+                        <button id="send" class="send" type="submit" disabled aria-label="发送消息" title="发送消息">
                             <span aria-hidden="true">↑</span>
                         </button>
                     </div>
                 </form>
+                <p id="chat-quota" class="chat-quota" role="status" hidden></p>
                 <p id="status" class="status" role="status"></p>
                 <p class="shortcut">Enter 发送 · Shift + Enter 换行</p>
             </div>

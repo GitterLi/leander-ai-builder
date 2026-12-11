@@ -10,7 +10,10 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from billing import BillingEstimate, ModelCatalog, billing_time, model_catalog, model_cost, total_billing
-from chat_history import Source, conversation_context, require_local_request, save_chat
+from chat_history import (
+    Source, conversation_context, history_db, require_conversation_owner, require_local_request, reserve_chat, save_chat,
+)
+from deployment import visitor_id
 from page_reader import PageReadError, read_page
 from providers import DEFAULT_MODEL, siliconflow_chat
 from search_tool import SearchArguments, parse_tool_call_preview, tool_call_payload, web_search
@@ -294,7 +297,14 @@ def chat_models() -> ModelCatalog:
 
 @router.post("/chat", summary="用硅基流动模型问答，可联网搜索")
 def chat(request: ChatRequest, http_request: Request) -> ChatResponse:
-    if request.conversation_id is not None:
+    visitor = visitor_id(http_request)
+    if visitor is not None:
+        with history_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if request.conversation_id is not None:
+                require_conversation_owner(connection, str(request.conversation_id), visitor, claim=True)
+            reserve_chat(connection, visitor)
+    elif request.conversation_id is not None:
         require_local_request(http_request)
     response = build_chat_response(request)
     try:

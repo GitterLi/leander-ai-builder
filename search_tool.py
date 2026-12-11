@@ -2,9 +2,11 @@ from datetime import datetime
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from chat_history import history_db, reserve_chat
+from deployment import visitor_id
 from providers import DEFAULT_MODEL, post_json, siliconflow_chat
 
 router = APIRouter()
@@ -135,6 +137,10 @@ def parse_tool_call_preview(result: dict) -> ToolCallPreview:
 
 
 @router.post("/chat/tool-call", summary="预览模型生成的工具调用")
-def preview_tool_call(request: ToolCallRequest) -> ToolCallPreview:
+def preview_tool_call(request: ToolCallRequest, http_request: Request) -> ToolCallPreview:
+    visitor = visitor_id(http_request)
+    if visitor is not None:
+        with history_db() as connection:
+            reserve_chat(connection, visitor)
     completion, _ = siliconflow_chat(tool_call_payload(request.question))
     return parse_tool_call_preview(completion)

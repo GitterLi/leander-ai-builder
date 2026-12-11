@@ -4,16 +4,19 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from chat import ChatRequest, build_chat_response
-from chat_history import ConversationTurn, history_db, insert_chat, read_turns, require_local_request
+from chat_history import (
+    ConversationTurn, chat_visitor, history_db, insert_chat, read_turns,
+    require_conversation_owner, reserve_chat,
+)
 
-router = APIRouter(dependencies=[Depends(require_local_request)], tags=["chat jobs"])
+router = APIRouter(tags=["chat jobs"])
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -100,21 +103,24 @@ async def chat_job_lifespan(app: FastAPI):
 
 
 @router.post("/chat/jobs", status_code=202, summary="提交后台问答")
-def submit_job(payload: NewChatJob, request: Request) -> ChatJob:
+def submit_job(payload: NewChatJob, request: Request, visitor: Annotated[str | None, Depends(chat_visitor)]) -> ChatJob:
     job_id, conversation_id = str(payload.job_id), str(payload.conversation_id)
     request_json = payload.model_dump_json(exclude={"job_id"})
     with history_db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute("SELECT * FROM chat_jobs WHERE id = ?", (job_id,)).fetchone()
         if existing is not None:
+            require_conversation_owner(connection, existing["conversation_id"], visitor)
             if existing["request_json"] != request_json:
                 raise HTTPException(status_code=409, detail="此任务 ID 已用于另一条消息。")
             return ChatJob.model_validate(dict(existing))
+        require_conversation_owner(connection, conversation_id, visitor, claim=True)
         active = connection.execute("""
             SELECT id FROM chat_jobs WHERE conversation_id = ? AND status IN ('queued', 'running')
         """, (conversation_id,)).fetchone()
         if active is not None:
             raise HTTPException(status_code=409, detail="这个会话已有任务在运行。")
+        reserve_chat(connection, visitor)
         connection.execute("""
             INSERT INTO chat_jobs (id, conversation_id, question, request_json, created_at, status)
             VALUES (?, ?, ?, ?, ?, 'queued')
@@ -127,20 +133,24 @@ def submit_job(payload: NewChatJob, request: Request) -> ChatJob:
 
 
 @router.get("/chat/jobs/{job_id}", summary="查看后台问答状态")
-def get_job(job_id: UUID, response: Response) -> ChatJob:
+def get_job(job_id: UUID, response: Response, visitor: Annotated[str | None, Depends(chat_visitor)]) -> ChatJob:
     response.headers["Cache-Control"] = "no-store"
     with history_db() as connection:
         row = connection.execute("SELECT * FROM chat_jobs WHERE id = ?", (str(job_id),)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="找不到这条后台任务。")
+        if row is None:
+            raise HTTPException(status_code=404, detail="找不到这条后台任务。")
+        require_conversation_owner(connection, row["conversation_id"], visitor)
     return ChatJob.model_validate(dict(row))
 
 
 @router.get("/conversations/{conversation_id}/state", summary="恢复聊天消息和当前后台任务")
-def conversation_state(conversation_id: UUID, response: Response) -> ConversationState:
+def conversation_state(
+    conversation_id: UUID, response: Response, visitor: Annotated[str | None, Depends(chat_visitor)],
+) -> ConversationState:
     response.headers["Cache-Control"] = "no-store"
     with history_db() as connection:
         connection.execute("BEGIN")
+        require_conversation_owner(connection, str(conversation_id), visitor)
         turns = read_turns(connection, conversation_id)
         row = connection.execute("""
             SELECT * FROM chat_jobs WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1

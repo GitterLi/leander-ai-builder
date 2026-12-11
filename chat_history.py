@@ -3,25 +3,29 @@ import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from billing import BillingEstimate
+from deployment import open_visitor_session, visitor_id
 from navigation import navigable_page
 
 HISTORY_DIRECTORY = Path(os.environ.get("CHAT_HISTORY_DIR") or Path(__file__).with_name(".history"))
 PAGE_SIZE = 30
+DAILY_LIMIT = 3
+QUOTA_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 
 def require_local_request(request: Request) -> None:
-    if getattr(request.state, "public_site_authenticated", False):
-        return
+    if request.app.state.visitor_secret:
+        raise HTTPException(status_code=403, detail="完整调用记录仅在本机可查看")
     try:
         client_is_local = request.client and ipaddress.ip_address(request.client.host).is_loopback
     except ValueError:
@@ -31,7 +35,21 @@ def require_local_request(request: Request) -> None:
 
 
 router = APIRouter(dependencies=[Depends(require_local_request)], include_in_schema=False)
-conversation_router = APIRouter(dependencies=[Depends(require_local_request)], tags=["conversations"])
+conversation_router = APIRouter(tags=["conversations"])
+
+
+def chat_visitor(request: Request) -> str | None:
+    visitor = visitor_id(request)
+    if visitor is None:
+        require_local_request(request)
+    return visitor
+
+
+class ChatQuota(BaseModel):
+    limit: int
+    remaining: int
+    resets_at: datetime
+
 
 
 class Source(BaseModel):
@@ -96,7 +114,81 @@ def history_db():
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_job_per_conversation
                 ON chat_jobs (conversation_id) WHERE status IN ('queued', 'running')
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS conversation_owners (
+                    conversation_id TEXT PRIMARY KEY,
+                    visitor_id TEXT NOT NULL
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS daily_chat_quota (
+                    visitor_id TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    used INTEGER NOT NULL,
+                    PRIMARY KEY (visitor_id, day)
+                )
+            """)
             yield connection
+
+
+def require_conversation_owner(
+    connection: sqlite3.Connection, conversation_id: str, visitor: str | None, *, claim: bool = False,
+) -> None:
+    if visitor is None:
+        return
+    owner = connection.execute(
+        "SELECT visitor_id FROM conversation_owners WHERE conversation_id = ?", (conversation_id,),
+    ).fetchone()
+    if owner is not None and owner["visitor_id"] == visitor:
+        return
+    if owner is None and claim:
+        legacy = connection.execute("""
+            SELECT 1 FROM conversation_turns WHERE conversation_id = ?
+            UNION ALL SELECT 1 FROM chat_jobs WHERE conversation_id = ?
+            LIMIT 1
+        """, (conversation_id, conversation_id)).fetchone()
+        if legacy is None:
+            connection.execute(
+                "INSERT INTO conversation_owners (conversation_id, visitor_id) VALUES (?, ?)",
+                (conversation_id, visitor),
+            )
+            return
+    raise HTTPException(status_code=404, detail="找不到这段会话。")
+
+
+def quota_window() -> tuple[str, datetime]:
+    today = datetime.now(QUOTA_TIMEZONE).date()
+    return today.isoformat(), datetime.combine(today + timedelta(days=1), time.min, QUOTA_TIMEZONE)
+
+
+def reserve_chat(connection: sqlite3.Connection, visitor: str | None) -> None:
+    if visitor is None:
+        return
+    day, resets_at = quota_window()
+    result = connection.execute("""
+        INSERT INTO daily_chat_quota (visitor_id, day, used) VALUES (?, ?, 1)
+        ON CONFLICT(visitor_id, day) DO UPDATE SET used = used + 1 WHERE used < ?
+    """, (visitor, day, DAILY_LIMIT))
+    if result.rowcount != 1:
+        retry_after = max(1, round((resets_at - datetime.now(QUOTA_TIMEZONE)).total_seconds()))
+        raise HTTPException(
+            status_code=429, detail="今天的 3 次免费体验已用完，明天 00:00（北京时间）恢复。",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+@conversation_router.get("/chat/quota", summary="查询今日免费体验额度")
+def get_quota(request: Request, response: Response) -> ChatQuota | None:
+    response.headers["Cache-Control"] = "no-store"
+    visitor = open_visitor_session(request, response)
+    if visitor is None:
+        return None
+    day, resets_at = quota_window()
+    with history_db() as connection:
+        row = connection.execute(
+            "SELECT used FROM daily_chat_quota WHERE visitor_id = ? AND day = ?", (visitor, day),
+        ).fetchone()
+    return ChatQuota(limit=DAILY_LIMIT, remaining=DAILY_LIMIT - (row["used"] if row else 0), resets_at=resets_at)
 
 
 def insert_chat(connection: sqlite3.Connection, question: str, response_json: str,
@@ -134,7 +226,7 @@ def conversation_context(conversation_id: UUID) -> list[dict[str, str]]:
 
 
 @conversation_router.get("/conversations", summary="列出本机聊天会话")
-def list_conversations(response: Response) -> list[ConversationSummary]:
+def list_conversations(response: Response, visitor: Annotated[str | None, Depends(chat_visitor)]) -> list[ConversationSummary]:
     response.headers["Cache-Control"] = "no-store"
     with history_db() as connection:
         rows = connection.execute("""
@@ -150,17 +242,23 @@ def list_conversations(response: Response) -> list[ConversationSummary]:
                     MAX(active) OVER (PARTITION BY conversation_id) AS active,
                     ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY created_at) AS position
                 FROM entries
+                WHERE ? IS NULL OR conversation_id IN (
+                    SELECT conversation_id FROM conversation_owners WHERE visitor_id = ?
+                )
             )
             SELECT id, title, updated_at, active FROM summaries WHERE position = 1
             ORDER BY updated_at DESC
-        """).fetchall()
+        """, (visitor, visitor)).fetchall()
     return [ConversationSummary.model_validate(dict(row)) for row in rows]
 
 
 @conversation_router.get("/conversations/{conversation_id}", summary="读取本机聊天消息")
-def get_conversation(conversation_id: UUID, response: Response) -> list[ConversationTurn]:
+def get_conversation(
+    conversation_id: UUID, response: Response, visitor: Annotated[str | None, Depends(chat_visitor)],
+) -> list[ConversationTurn]:
     response.headers["Cache-Control"] = "no-store"
     with history_db() as connection:
+        require_conversation_owner(connection, str(conversation_id), visitor)
         return read_turns(connection, conversation_id)
 
 

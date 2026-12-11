@@ -77,6 +77,8 @@ a { color: var(--accent); text-underline-offset: .18em; }
 .search-control input { accent-color: var(--accent); width: 1rem; height: 1rem; }
 .send { display: grid; place-items: center; width: 2.35rem; height: 2.35rem; border: 0; border-radius: .65rem; background: var(--accent); color: white; font-size: 1.35rem; font-weight: 650; }
 .send:hover:not(:disabled) { background: var(--forest); }
+.chat-quota { color: var(--muted); font-size: .8rem; margin: .45rem .1rem 0; text-align: center; }
+.chat-quota.exhausted { color: #90542a; }
 .status { margin: .35rem .1rem 0; color: #9a392a; font-size: .83rem; }
 .status:empty { display: none; }
 .retry-message { margin-top: .2rem; padding: .35rem .55rem; color: var(--accent); background: var(--surface); border: 1px solid var(--line); border-radius: .35rem; }
