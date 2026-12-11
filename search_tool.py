@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from chat_history import history_db, reserve_chat
+from chat_history import history_db, refund_chat, reserve_chat
 from deployment import visitor_id
 from providers import DEFAULT_MODEL, post_json, siliconflow_chat
 
@@ -139,8 +139,15 @@ def parse_tool_call_preview(result: dict) -> ToolCallPreview:
 @router.post("/chat/tool-call", summary="预览模型生成的工具调用")
 def preview_tool_call(request: ToolCallRequest, http_request: Request) -> ToolCallPreview:
     visitor = visitor_id(http_request)
+    day = None
     if visitor is not None:
         with history_db() as connection:
-            reserve_chat(connection, visitor)
-    completion, _ = siliconflow_chat(tool_call_payload(request.question))
-    return parse_tool_call_preview(completion)
+            day = reserve_chat(connection, visitor, http_request)
+    try:
+        completion, _ = siliconflow_chat(tool_call_payload(request.question))
+        return parse_tool_call_preview(completion)
+    except Exception:
+        if visitor is not None and day is not None:
+            with history_db() as connection:
+                refund_chat(connection, visitor, day)
+        raise

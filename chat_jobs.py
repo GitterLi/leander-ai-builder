@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from pydantic import BaseModel
 from chat import ChatRequest, build_chat_response
 from chat_history import (
     ConversationTurn, chat_visitor, history_db, insert_chat, read_turns,
-    require_conversation_owner, reserve_chat,
+    refund_chat, require_conversation_owner, reserve_chat,
 )
 
 router = APIRouter(tags=["chat jobs"])
@@ -56,6 +57,7 @@ def run_job(job_id: str) -> None:
             connection.execute("""
                 UPDATE chat_jobs SET status = 'succeeded', runner_pid = NULL WHERE id = ?
             """, (job_id,))
+            settle_job_quota(connection, job_id)
     except HTTPException as error:
         detail = error.detail
         message = detail.get("message") if isinstance(detail, dict) else detail
@@ -65,12 +67,23 @@ def run_job(job_id: str) -> None:
         report_failure(job_id, "后台任务失败，可以重新发送。")
 
 
+def settle_job_quota(connection: sqlite3.Connection, job_id: str, *, refund: bool = False) -> None:
+    if refund:
+        reservation = connection.execute(
+            "SELECT visitor_id, day FROM pending_chat_quota WHERE job_id = ?", (job_id,),
+        ).fetchone()
+        if reservation:
+            refund_chat(connection, reservation["visitor_id"], reservation["day"])
+    connection.execute("DELETE FROM pending_chat_quota WHERE job_id = ?", (job_id,))
+
+
 def report_failure(job_id: str, message: str) -> None:
     with history_db() as connection:
         connection.execute("""
             UPDATE chat_jobs SET status = 'failed', error = ?, runner_pid = NULL
             WHERE id = ?
         """, (message, job_id))
+        settle_job_quota(connection, job_id, refund=True)
 
 
 def recover_queued_jobs() -> list[str]:
@@ -80,10 +93,12 @@ def recover_queued_jobs() -> list[str]:
             try:
                 os.kill(job["runner_pid"], 0)
             except ProcessLookupError:
-                connection.execute("""
+                stopped = connection.execute("""
                     UPDATE chat_jobs SET status = 'failed', error = ?, runner_pid = NULL
                     WHERE id = ? AND runner_pid = ?
-                """, ("本地服务此前停止，任务未完成。可以重新发送。", job["id"], job["runner_pid"]))
+                """, ("服务此前停止，任务未完成。可以重新发送。", job["id"], job["runner_pid"]))
+                if stopped.rowcount:
+                    settle_job_quota(connection, job["id"], refund=True)
             except PermissionError:
                 continue
         queued = connection.execute("SELECT id FROM chat_jobs WHERE status = 'queued' ORDER BY created_at")
@@ -120,7 +135,11 @@ def submit_job(payload: NewChatJob, request: Request, visitor: Annotated[str | N
         """, (conversation_id,)).fetchone()
         if active is not None:
             raise HTTPException(status_code=409, detail="这个会话已有任务在运行。")
-        reserve_chat(connection, visitor)
+        if visitor is not None:
+            day = reserve_chat(connection, visitor, request)
+            connection.execute(
+                "INSERT INTO pending_chat_quota (job_id, visitor_id, day) VALUES (?, ?, ?)", (job_id, visitor, day),
+            )
         connection.execute("""
             INSERT INTO chat_jobs (id, conversation_id, question, request_json, created_at, status)
             VALUES (?, ?, ?, ?, ?, 'queued')

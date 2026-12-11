@@ -228,7 +228,7 @@ function scrollToLatest() {
 function updateComposer() {
     promptField.style.height = "auto";
     promptField.style.height = Math.min(promptField.scrollHeight, 160) + "px";
-    sendButton.disabled = loading || quota === undefined || quota?.remaining === 0 ||
+    sendButton.disabled = loading || quota === undefined || quota?.remaining === 0 || quota?.network_blocked ||
         submitting.has(activeId) || isActive(activeJob) || !promptField.value.trim();
 }
 
@@ -294,10 +294,14 @@ async function refreshQuota() {
     clearTimeout(quotaTimer);
     quotaLabel.hidden = quota === null;
     if (quota !== null) {
-        quotaLabel.textContent = quota.remaining === 0
-            ? "今日免费体验已用完 · 北京时间 00:00 恢复"
-            : `今日免费体验剩余 ${quota.remaining} / ${quota.limit} 次 · 北京时间 00:00 刷新`;
-        quotaLabel.classList.toggle("exhausted", quota.remaining === 0);
+        if (quota.network_blocked) {
+            quotaLabel.textContent = "当前网络今日免费额度已用完 · 北京时间 00:00 恢复";
+        } else if (quota.remaining === 0) {
+            quotaLabel.textContent = "今日免费体验已用完 · 北京时间 00:00 恢复";
+        } else {
+            quotaLabel.textContent = `今日免费体验剩余 ${quota.remaining} / ${quota.limit} 次 · 北京时间 00:00 刷新`;
+        }
+        quotaLabel.classList.toggle("exhausted", quota.network_blocked || quota.remaining === 0);
         const untilReset = Date.parse(quota.resets_at) - Date.now();
         quotaTimer = setTimeout(() => refreshQuota().catch(() => {}), Math.max(1000, untilReset + 1000));
     }
@@ -422,7 +426,11 @@ function renderSnapshot({ turns, job }) {
 async function loadSnapshot(id) {
     const request = ++snapshotRequest;
     const snapshot = await api("/conversations/" + encodeURIComponent(id) + "/state");
-    if (activeId === id && request === snapshotRequest) renderSnapshot(snapshot);
+    if (activeId === id && request === snapshotRequest) {
+        const released = isActive(activeJob) && snapshot.job?.status === "failed";
+        renderSnapshot(snapshot);
+        if (released) await refreshQuota().catch(() => {});
+    }
 }
 
 function pollProgress() {

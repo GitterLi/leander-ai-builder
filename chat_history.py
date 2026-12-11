@@ -14,12 +14,13 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from billing import BillingEstimate
-from deployment import open_visitor_session, visitor_id
+from deployment import network_quota_key, open_visitor_session, visitor_id
 from navigation import navigable_page
 
 HISTORY_DIRECTORY = Path(os.environ.get("CHAT_HISTORY_DIR") or Path(__file__).with_name(".history"))
 PAGE_SIZE = 30
 DAILY_LIMIT = 3
+DAILY_NETWORK_LIMIT = 300
 QUOTA_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 
@@ -49,6 +50,7 @@ class ChatQuota(BaseModel):
     limit: int
     remaining: int
     resets_at: datetime
+    network_blocked: bool
 
 
 
@@ -128,6 +130,21 @@ def history_db():
                     PRIMARY KEY (visitor_id, day)
                 )
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS daily_network_quota (
+                    network_key TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    used INTEGER NOT NULL,
+                    PRIMARY KEY (network_key, day)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS pending_chat_quota (
+                    job_id TEXT PRIMARY KEY,
+                    visitor_id TEXT NOT NULL,
+                    day TEXT NOT NULL
+                )
+            """)
             yield connection
 
 
@@ -161,20 +178,40 @@ def quota_window() -> tuple[str, datetime]:
     return today.isoformat(), datetime.combine(today + timedelta(days=1), time.min, QUOTA_TIMEZONE)
 
 
-def reserve_chat(connection: sqlite3.Connection, visitor: str | None) -> None:
-    if visitor is None:
-        return
+def quota_exhausted(resets_at: datetime, *, network: bool = False) -> HTTPException:
+    retry_after = max(1, round((resets_at - datetime.now(QUOTA_TIMEZONE)).total_seconds()))
+    message = ("当前网络的 300 次免费体验已用完，明天 00:00（北京时间）恢复。" if network
+               else "今天的 3 次免费体验已用完，明天 00:00（北京时间）恢复。")
+    return HTTPException(
+        status_code=429, detail={"message": message, "scope": "network" if network else "visitor"},
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def reserve_chat(connection: sqlite3.Connection, visitor: str, request: Request) -> str:
     day, resets_at = quota_window()
+    network = network_quota_key(request, day)
     result = connection.execute("""
         INSERT INTO daily_chat_quota (visitor_id, day, used) VALUES (?, ?, 1)
         ON CONFLICT(visitor_id, day) DO UPDATE SET used = used + 1 WHERE used < ?
     """, (visitor, day, DAILY_LIMIT))
     if result.rowcount != 1:
-        retry_after = max(1, round((resets_at - datetime.now(QUOTA_TIMEZONE)).total_seconds()))
-        raise HTTPException(
-            status_code=429, detail="今天的 3 次免费体验已用完，明天 00:00（北京时间）恢复。",
-            headers={"Retry-After": str(retry_after)},
-        )
+        raise quota_exhausted(resets_at)
+    result = connection.execute("""
+        INSERT INTO daily_network_quota (network_key, day, used) VALUES (?, ?, 1)
+        ON CONFLICT(network_key, day) DO UPDATE SET used = used + 1 WHERE used < ?
+    """, (network, day, DAILY_NETWORK_LIMIT))
+    if result.rowcount != 1:
+        # The caller's database transaction rolls back the visitor reservation.
+        raise quota_exhausted(resets_at, network=True)
+    return day
+
+
+def refund_chat(connection: sqlite3.Connection, visitor: str, day: str) -> None:
+    connection.execute(
+        "UPDATE daily_chat_quota SET used = used - 1 WHERE visitor_id = ? AND day = ? AND used > 0",
+        (visitor, day),
+    )
 
 
 @conversation_router.get("/chat/quota", summary="查询今日免费体验额度")
@@ -184,11 +221,18 @@ def get_quota(request: Request, response: Response) -> ChatQuota | None:
     if visitor is None:
         return None
     day, resets_at = quota_window()
+    network = network_quota_key(request, day)
     with history_db() as connection:
         row = connection.execute(
             "SELECT used FROM daily_chat_quota WHERE visitor_id = ? AND day = ?", (visitor, day),
         ).fetchone()
-    return ChatQuota(limit=DAILY_LIMIT, remaining=DAILY_LIMIT - (row["used"] if row else 0), resets_at=resets_at)
+        network_row = connection.execute(
+            "SELECT used FROM daily_network_quota WHERE network_key = ? AND day = ?", (network, day),
+        ).fetchone()
+    return ChatQuota(
+        limit=DAILY_LIMIT, remaining=DAILY_LIMIT - (row["used"] if row else 0), resets_at=resets_at,
+        network_blocked=network_row is not None and network_row["used"] >= DAILY_NETWORK_LIMIT,
+    )
 
 
 def insert_chat(connection: sqlite3.Connection, question: str, response_json: str,
